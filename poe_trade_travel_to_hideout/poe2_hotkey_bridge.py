@@ -4,14 +4,15 @@
 Listens for a global OS hotkey (even when Firefox/Chrome is in the background)
 and wakes up the userscript's long-poll endpoint on http://127.0.0.1:47821.
 
-You can also trigger a teleport from any external hotkey tool (AutoHotkey,
+You can also trigger actions from any external hotkey tool (AutoHotkey,
 Hammerspoon, Stream Deck, etc.) via:
-    curl -X POST http://127.0.0.1:47821/trigger
+    curl -X POST "http://127.0.0.1:47821/trigger?action=travel"
+    curl -X POST "http://127.0.0.1:47821/trigger?action=wait"
 
 Usage:
-    python3 poe2_hotkey_bridge.py                 # default hotkey: f2
-    python3 poe2_hotkey_bridge.py --key f3        # custom key
-    python3 poe2_hotkey_bridge.py --http-only     # no pynput needed; use POST /trigger
+    python3 poe2_hotkey_bridge.py                                # default: f2=travel, f3=wait
+    python3 poe2_hotkey_bridge.py --travel-key f2 --wait-key f4  # custom keys
+    python3 poe2_hotkey_bridge.py --http-only                    # no pynput needed; use POST /trigger
 """
 
 from __future__ import annotations
@@ -26,30 +27,36 @@ from urllib.parse import parse_qs, urlparse
 HOST = "127.0.0.1"
 PORT = 47821
 POLL_WAIT_SECONDS = 25.0
+VALID_ACTIONS = ("travel", "wait")
 
 
 class TriggerHub:
     def __init__(self, cooldown_seconds: float = 0.35) -> None:
         self._cond = threading.Condition()
         self._seq = 0
-        self._last_trigger_monotonic = 0.0
+        self._action: str | None = None
+        self._last_trigger_by_action: dict[str, float] = {}
         self._cooldown_seconds = cooldown_seconds
 
-    def current_seq(self) -> int:
+    def current_state(self) -> tuple[int, str | None]:
         with self._cond:
-            return self._seq
+            return self._seq, self._action
 
-    def trigger(self) -> tuple[bool, int]:
+    def trigger(self, action: str = "travel") -> tuple[bool, int, str]:
+        if action not in VALID_ACTIONS:
+            raise ValueError(f"invalid action: {action}")
         with self._cond:
             now = time.monotonic()
-            if now - self._last_trigger_monotonic < self._cooldown_seconds:
-                return False, self._seq
-            self._last_trigger_monotonic = now
+            last = self._last_trigger_by_action.get(action)
+            if last is not None and now - last < self._cooldown_seconds:
+                return False, self._seq, action
+            self._last_trigger_by_action[action] = now
             self._seq += 1
+            self._action = action
             self._cond.notify_all()
-            return True, self._seq
+            return True, self._seq, action
 
-    def wait_for_next(self, since: int, timeout_seconds: float) -> int:
+    def wait_for_next(self, since: int, timeout_seconds: float) -> tuple[int, str | None]:
         deadline = time.monotonic() + timeout_seconds
         with self._cond:
             while self._seq <= since:
@@ -57,7 +64,7 @@ class TriggerHub:
                 if remaining <= 0:
                     break
                 self._cond.wait(timeout=remaining)
-            return self._seq
+            return self._seq, self._action
 
 
 def make_handler(hub: TriggerHub) -> type[BaseHTTPRequestHandler]:
@@ -79,7 +86,8 @@ def make_handler(hub: TriggerHub) -> type[BaseHTTPRequestHandler]:
 
             params = parse_qs(parsed.query)
             if "init" in params:
-                self._send_json(200, {"seq": hub.current_seq()})
+                seq, action = hub.current_state()
+                self._send_json(200, {"seq": seq, "action": action})
                 return
 
             try:
@@ -88,8 +96,8 @@ def make_handler(hub: TriggerHub) -> type[BaseHTTPRequestHandler]:
                 self._send_json(400, {"error": "invalid_since"})
                 return
 
-            seq = hub.wait_for_next(since, POLL_WAIT_SECONDS)
-            self._send_json(200, {"seq": seq})
+            seq, action = hub.wait_for_next(since, POLL_WAIT_SECONDS)
+            self._send_json(200, {"seq": seq, "action": action})
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
@@ -97,10 +105,16 @@ def make_handler(hub: TriggerHub) -> type[BaseHTTPRequestHandler]:
                 self._send_json(404, {"error": "not_found"})
                 return
 
-            fired, seq = hub.trigger()
+            params = parse_qs(parsed.query)
+            action = params.get("action", ["travel"])[0].strip().lower()
+            if action not in VALID_ACTIONS:
+                self._send_json(400, {"error": "invalid_action"})
+                return
+
+            fired, seq, action = hub.trigger(action)
             if fired:
-                print(f"[bridge] triggered #{seq}", flush=True)
-            self._send_json(200, {"triggered": fired, "seq": seq})
+                print(f"[bridge] triggered '{action}' #{seq}", flush=True)
+            self._send_json(200, {"triggered": fired, "seq": seq, "action": action})
 
         def log_message(self, format: str, *args: object) -> None:
             return
@@ -108,7 +122,7 @@ def make_handler(hub: TriggerHub) -> type[BaseHTTPRequestHandler]:
     return BridgeHandler
 
 
-def start_hotkey_listener(key_name: str, hub: TriggerHub) -> object:
+def start_hotkey_listener(travel_key: str, wait_key: str, hub: TriggerHub) -> object:
     try:
         from pynput import keyboard
     except ImportError as exc:
@@ -117,20 +131,30 @@ def start_hotkey_listener(key_name: str, hub: TriggerHub) -> object:
             "or run with `--http-only` and trigger POST /trigger from AutoHotkey/Hammerspoon)."
         ) from exc
 
-    target_name = key_name.strip().lower()
-    target_special = getattr(keyboard.Key, target_name, None)
+    def build_matcher(key_name: str):
+        target_name = key_name.strip().lower()
+        target_special = getattr(keyboard.Key, target_name, None)
 
-    def matches(key: object) -> bool:
-        if target_special is not None:
-            return key == target_special
-        char = getattr(key, "char", None)
-        return isinstance(char, str) and char.lower() == target_name
+        def matches(key: object) -> bool:
+            if target_special is not None:
+                return key == target_special
+            char = getattr(key, "char", None)
+            return isinstance(char, str) and char.lower() == target_name
+
+        return matches
+
+    bindings = [
+        ("travel", travel_key, build_matcher(travel_key)),
+        ("wait", wait_key, build_matcher(wait_key)),
+    ]
 
     def on_press(key: object) -> None:
-        if matches(key):
-            fired, seq = hub.trigger()
-            if fired:
-                print(f"[bridge] hotkey '{key_name}' -> teleport #{seq}", flush=True)
+        for action, key_name, matches in bindings:
+            if matches(key):
+                fired, seq, _ = hub.trigger(action)
+                if fired:
+                    print(f"[bridge] hotkey '{key_name}' -> {action} #{seq}", flush=True)
+                return
 
     listener = keyboard.Listener(on_press=on_press)
     listener.daemon = True
@@ -142,7 +166,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="PoE2 trade one-key teleport hotkey bridge")
     parser.add_argument("--host", default=HOST)
     parser.add_argument("--port", type=int, default=PORT)
-    parser.add_argument("--key", default="f2", help="Global hotkey name (e.g. f2, f3, `)")
+    parser.add_argument("--travel-key", default="f2", help="Global hotkey for Travel now (default: f2)")
+    parser.add_argument("--wait-key", default="f3", help="Global hotkey for Wait-for-Next toggle (default: f3)")
     parser.add_argument(
         "--http-only",
         action="store_true",
@@ -152,8 +177,11 @@ def main() -> None:
 
     hub = TriggerHub()
     if not args.http_only:
-        start_hotkey_listener(args.key, hub)
-        print(f"[bridge] listening for global key '{args.key}'", flush=True)
+        start_hotkey_listener(args.travel_key, args.wait_key, hub)
+        print(
+            f"[bridge] listening for global keys: travel='{args.travel_key}', wait='{args.wait_key}'",
+            flush=True,
+        )
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(hub))
     print(f"[bridge] HTTP server on http://{args.host}:{args.port} (Ctrl+C to stop)", flush=True)

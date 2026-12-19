@@ -1,16 +1,11 @@
 // ==UserScript==
 // @name         PoE2 Trade One-Key Teleport (Latest Result + Background Hotkey)
 // @namespace    poe2-one-key-teleport
-// @version      4.1.0
+// @version      5.0.0
 // @description  One-key top-row "Travel to Hideout" on the latest alerted PoE2 trade2 tab, auto-confirming "In demand / Teleport anyway?", with optional background hotkey bridge.
 // @match        *://*.pathofexile.com/trade2/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
-// @grant        GM_getValue
-// @grant        GM_setValue
-// @grant        GM_registerMenuCommand
-// @grant        GM_unregisterMenuCommand
-// @grant        GM_addValueChangeListener
 // @connect      127.0.0.1
 // @connect      localhost
 // ==/UserScript==
@@ -19,17 +14,17 @@
   "use strict";
 
   const CONFIG = {
-    // In-browser hotkey (KeyboardEvent.key value, e.g. "F2", "`", "t")
-    HOTKEY: "F2",
-    // false = click the latest alerted listing immediately on hotkey press
-    // true  = hotkey toggles "armed" state; automatically clicks the next new listing once (one-shot)
-    WAIT_FOR_NEXT_MODE: false,
+    // In-browser hotkeys (KeyboardEvent.key values, e.g. "F2", "F3", "`", "t")
+    // TRAVEL_HOTKEY clicks the latest alerted listing now (and cancels any active wait).
+    // WAIT_HOTKEY toggles one-shot waiting for the next new listing refresh.
+    TRAVEL_HOTKEY: "F2",
+    WAIT_HOTKEY: "F3",
     // Connect to poe2_hotkey_bridge.py so the hotkey works while the browser is in the background
     BRIDGE_ENABLED: true,
     BRIDGE_URL: "http://127.0.0.1:47821",
     // Also auto-click "In demand / Teleport anyway?" after manual mouse clicks
     AUTO_CONFIRM_MANUAL_CLICK: true,
-    // Random delay range (ms) before the first click when WAIT_FOR_NEXT_MODE catches a new listing
+    // Random delay range (ms) before the first click when Wait-for-Next catches a new listing
     FIRST_CLICK_DELAY_MIN_MS: 100,
     FIRST_CLICK_DELAY_MAX_MS: 180,
     // Random delay range (ms) before clicking "In demand / Teleport anyway?".
@@ -42,12 +37,11 @@
     COOLDOWN_MS: 350,
   };
 
-  const CHANNEL_NAME = "poe2-one-key-teleport-v4";
-  const LATEST_STORAGE_KEY = "poe2_tp_latest_v4";
-  const ARMED_STORAGE_KEY = "poe2_tp_armed_v4";
-  const COOLDOWN_STORAGE_KEY = "poe2_tp_last_trigger_v4";
-  const WAIT_MODE_VALUE_KEY = "poe2_tp_wait_for_next_mode";
-  const LOCK_NAME = "poe2-tp-bridge-leader-v4";
+  const CHANNEL_NAME = "poe2-one-key-teleport-v5";
+  const LATEST_STORAGE_KEY = "poe2_tp_latest_v5";
+  const ARMED_STORAGE_KEY = "poe2_tp_armed_v5";
+  const COOLDOWN_STORAGE_PREFIX = "poe2_tp_last_trigger_v5_";
+  const LOCK_NAME = "poe2-tp-bridge-leader-v5";
   const POLL_RETRY_MS = 2500;
   const POLL_TIMEOUT_MS = 35000;
 
@@ -62,8 +56,8 @@
       : null;
 
   const consumedListingIds = new Set();
+  const lastTriggerAtByAction = { travel: 0, wait: 0 };
 
-  let lastTriggerAt = 0;
   let lastTopListingId = null;
   let wasLiveSearch = false;
   let hasSeenInitialNonLiveTop = false;
@@ -77,43 +71,6 @@
   let bridgeRetryTimer = null;
   let bridgeRequestHandle = null;
   let bridgeStopped = false;
-
-  // Persisted across reloads and synced across open trade2 tabs via GM storage.
-  let waitForNextMode =
-    typeof GM_getValue === "function"
-      ? Boolean(GM_getValue(WAIT_MODE_VALUE_KEY, CONFIG.WAIT_FOR_NEXT_MODE))
-      : CONFIG.WAIT_FOR_NEXT_MODE;
-  let menuCommandId = null;
-
-  function renderMenu() {
-    if (typeof GM_registerMenuCommand !== "function") return;
-    if (menuCommandId !== null && typeof GM_unregisterMenuCommand === "function") {
-      GM_unregisterMenuCommand(menuCommandId);
-    }
-    const label = waitForNextMode
-      ? "Wait-for-Next Mode: ON (click to disable)"
-      : "Wait-for-Next Mode: OFF (click to enable)";
-    menuCommandId = GM_registerMenuCommand(label, () => {
-      waitForNextMode = !waitForNextMode;
-      if (typeof GM_setValue === "function") {
-        GM_setValue(WAIT_MODE_VALUE_KEY, waitForNextMode);
-      }
-      if (!waitForNextMode) {
-        removeStorage(ARMED_STORAGE_KEY);
-      }
-      renderMenu();
-      notifyVisible(waitForNextMode ? "Mode: Wait for next listing" : "Mode: Instant latest");
-    });
-  }
-
-  if (typeof GM_addValueChangeListener === "function") {
-    GM_addValueChangeListener(WAIT_MODE_VALUE_KEY, (_name, _oldVal, newVal, remote) => {
-      if (!remote) return;
-      waitForNextMode = Boolean(newVal);
-      renderMenu();
-    });
-  }
-  renderMenu();
 
   function readJsonStorage(key) {
     try {
@@ -140,19 +97,20 @@
     }
   }
 
-  function claimTriggerCooldown() {
+  function claimTriggerCooldown(action) {
     const now = Date.now();
-    if (now - lastTriggerAt < CONFIG.COOLDOWN_MS) return false;
+    if (now - (lastTriggerAtByAction[action] || 0) < CONFIG.COOLDOWN_MS) return false;
+    const storageKey = `${COOLDOWN_STORAGE_PREFIX}${action}`;
     try {
-      // Shared across tabs so pressing the hotkey while the browser is focused
-      // doesn't double-fire via both keydown and the background bridge.
-      const sharedLast = parseInt(localStorage.getItem(COOLDOWN_STORAGE_KEY) || "0", 10) || 0;
+      // Shared per-action cooldown prevents keydown + bridge double-firing the same key,
+      // while still letting Travel immediately cancel an active Wait.
+      const sharedLast = parseInt(localStorage.getItem(storageKey) || "0", 10) || 0;
       if (now - sharedLast < CONFIG.COOLDOWN_MS) return false;
-      localStorage.setItem(COOLDOWN_STORAGE_KEY, String(now));
+      localStorage.setItem(storageKey, String(now));
     } catch {
       // ignore storage errors
     }
-    lastTriggerAt = now;
+    lastTriggerAtByAction[action] = now;
     return true;
   }
 
@@ -357,8 +315,8 @@
     }, delayMs);
   }
 
-  function handleHotkey(allowLocalFallback) {
-    if (waitForNextMode) {
+  function handleAction(action, allowLocalFallback) {
+    if (action === "wait") {
       // Shared armed flag lets whichever trade2 tab refreshes next claim it once.
       if (readJsonStorage(ARMED_STORAGE_KEY)) {
         removeStorage(ARMED_STORAGE_KEY);
@@ -368,6 +326,12 @@
         notifyVisible("Armed: waiting for next listing");
       }
       return;
+    }
+
+    // Direct travel always cancels any pending wait-for-next state.
+    const cancelledWait = Boolean(readJsonStorage(ARMED_STORAGE_KEY));
+    if (cancelledWait) {
+      removeStorage(ARMED_STORAGE_KEY);
     }
 
     const latest = readJsonStorage(LATEST_STORAGE_KEY);
@@ -385,7 +349,11 @@
     if (allowLocalFallback) {
       triggerLocalTop();
     } else {
-      notifyVisible("No new Travel to Hideout result found");
+      notifyVisible(
+        cancelledWait
+          ? "Wait cancelled; no new Travel to Hideout result found"
+          : "No new Travel to Hideout result found"
+      );
     }
   }
 
@@ -424,7 +392,7 @@
 
     if (consumedListingIds.has(topId)) return;
 
-    if (waitForNextMode && readJsonStorage(ARMED_STORAGE_KEY)) {
+    if (readJsonStorage(ARMED_STORAGE_KEY)) {
       // Disarm immediately so only one listing fires even if multiple tabs refresh together.
       removeStorage(ARMED_STORAGE_KEY);
       triggerArmedRow(row, topId);
@@ -507,8 +475,11 @@
             if (typeof data.seq === "number") {
               const triggered = bridgeSeq !== null && data.seq > bridgeSeq;
               bridgeSeq = data.seq;
-              if (triggered && claimTriggerCooldown()) {
-                handleHotkey(false);
+              if (triggered) {
+                const action = data.action === "wait" ? "wait" : "travel";
+                if (claimTriggerCooldown(action)) {
+                  handleAction(action, false);
+                }
               }
             }
           } catch {
@@ -611,13 +582,24 @@
     "keydown",
     (event) => {
       if (event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
-      if (event.key.toLowerCase() !== CONFIG.HOTKEY.toLowerCase()) return;
-      if (!isFunctionKey(CONFIG.HOTKEY) && isEditableFocused(event.target)) return;
+      const pressed = event.key.toLowerCase();
+      let action = null;
+      let matchedKey = "";
+      if (pressed === CONFIG.TRAVEL_HOTKEY.toLowerCase()) {
+        action = "travel";
+        matchedKey = CONFIG.TRAVEL_HOTKEY;
+      } else if (pressed === CONFIG.WAIT_HOTKEY.toLowerCase()) {
+        action = "wait";
+        matchedKey = CONFIG.WAIT_HOTKEY;
+      } else {
+        return;
+      }
 
-      if (!claimTriggerCooldown()) return;
+      if (!isFunctionKey(matchedKey) && isEditableFocused(event.target)) return;
+      if (!claimTriggerCooldown(action)) return;
 
       event.preventDefault();
-      handleHotkey(true);
+      handleAction(action, true);
     },
     true
   );
