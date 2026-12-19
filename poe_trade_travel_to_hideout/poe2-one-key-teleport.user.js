@@ -1,0 +1,646 @@
+// ==UserScript==
+// @name         PoE2 Trade One-Key Teleport (Latest Result + Background Hotkey)
+// @namespace    poe2-one-key-teleport
+// @version      4.1.0
+// @description  One-key top-row "Travel to Hideout" on the latest alerted PoE2 trade2 tab, auto-confirming "In demand / Teleport anyway?", with optional background hotkey bridge.
+// @match        *://*.pathofexile.com/trade2/*
+// @run-at       document-idle
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
+// @grant        GM_addValueChangeListener
+// @connect      127.0.0.1
+// @connect      localhost
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  const CONFIG = {
+    // In-browser hotkey (KeyboardEvent.key value, e.g. "F2", "`", "t")
+    HOTKEY: "F2",
+    // false = click the latest alerted listing immediately on hotkey press
+    // true  = hotkey toggles "armed" state; automatically clicks the next new listing once (one-shot)
+    WAIT_FOR_NEXT_MODE: false,
+    // Connect to poe2_hotkey_bridge.py so the hotkey works while the browser is in the background
+    BRIDGE_ENABLED: true,
+    BRIDGE_URL: "http://127.0.0.1:47821",
+    // Also auto-click "In demand / Teleport anyway?" after manual mouse clicks
+    AUTO_CONFIRM_MANUAL_CLICK: true,
+    // Random delay range (ms) before the first click when WAIT_FOR_NEXT_MODE catches a new listing
+    FIRST_CLICK_DELAY_MIN_MS: 100,
+    FIRST_CLICK_DELAY_MAX_MS: 180,
+    // Random delay range (ms) before clicking "In demand / Teleport anyway?".
+    // Set both to 0 to click synchronously (avoids background-tab ~1s timer clamping when hidden/minimized).
+    CONFIRM_DELAY_MIN_MS: 100,
+    CONFIRM_DELAY_MAX_MS: 180,
+    // Stop watching for an in-demand prompt after this duration (ms)
+    CONFIRM_TIMEOUT_MS: 5000,
+    // Minimum interval (ms) between hotkey triggers
+    COOLDOWN_MS: 350,
+  };
+
+  const CHANNEL_NAME = "poe2-one-key-teleport-v4";
+  const LATEST_STORAGE_KEY = "poe2_tp_latest_v4";
+  const ARMED_STORAGE_KEY = "poe2_tp_armed_v4";
+  const COOLDOWN_STORAGE_KEY = "poe2_tp_last_trigger_v4";
+  const WAIT_MODE_VALUE_KEY = "poe2_tp_wait_for_next_mode";
+  const LOCK_NAME = "poe2-tp-bridge-leader-v4";
+  const POLL_RETRY_MS = 2500;
+  const POLL_TIMEOUT_MS = 35000;
+
+  const TAB_ID =
+    typeof crypto !== "undefined" && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+  const channel =
+    typeof BroadcastChannel !== "undefined"
+      ? new BroadcastChannel(CHANNEL_NAME)
+      : null;
+
+  const consumedListingIds = new Set();
+
+  let lastTriggerAt = 0;
+  let lastTopListingId = null;
+  let wasLiveSearch = false;
+  let hasSeenInitialNonLiveTop = false;
+  let syncQueued = false;
+
+  let activeObserver = null;
+  let activeTimeout = null;
+  let activeDelayTimer = null;
+
+  let bridgeSeq = null;
+  let bridgeRetryTimer = null;
+  let bridgeRequestHandle = null;
+  let bridgeStopped = false;
+
+  // Persisted across reloads and synced across open trade2 tabs via GM storage.
+  let waitForNextMode =
+    typeof GM_getValue === "function"
+      ? Boolean(GM_getValue(WAIT_MODE_VALUE_KEY, CONFIG.WAIT_FOR_NEXT_MODE))
+      : CONFIG.WAIT_FOR_NEXT_MODE;
+  let menuCommandId = null;
+
+  function renderMenu() {
+    if (typeof GM_registerMenuCommand !== "function") return;
+    if (menuCommandId !== null && typeof GM_unregisterMenuCommand === "function") {
+      GM_unregisterMenuCommand(menuCommandId);
+    }
+    const label = waitForNextMode
+      ? "Wait-for-Next Mode: ON (click to disable)"
+      : "Wait-for-Next Mode: OFF (click to enable)";
+    menuCommandId = GM_registerMenuCommand(label, () => {
+      waitForNextMode = !waitForNextMode;
+      if (typeof GM_setValue === "function") {
+        GM_setValue(WAIT_MODE_VALUE_KEY, waitForNextMode);
+      }
+      if (!waitForNextMode) {
+        removeStorage(ARMED_STORAGE_KEY);
+      }
+      renderMenu();
+      notifyVisible(waitForNextMode ? "Mode: Wait for next listing" : "Mode: Instant latest");
+    });
+  }
+
+  if (typeof GM_addValueChangeListener === "function") {
+    GM_addValueChangeListener(WAIT_MODE_VALUE_KEY, (_name, _oldVal, newVal, remote) => {
+      if (!remote) return;
+      waitForNextMode = Boolean(newVal);
+      renderMenu();
+    });
+  }
+  renderMenu();
+
+  function readJsonStorage(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeJsonStorage(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function removeStorage(key) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function claimTriggerCooldown() {
+    const now = Date.now();
+    if (now - lastTriggerAt < CONFIG.COOLDOWN_MS) return false;
+    try {
+      // Shared across tabs so pressing the hotkey while the browser is focused
+      // doesn't double-fire via both keydown and the background bridge.
+      const sharedLast = parseInt(localStorage.getItem(COOLDOWN_STORAGE_KEY) || "0", 10) || 0;
+      if (now - sharedLast < CONFIG.COOLDOWN_MS) return false;
+      localStorage.setItem(COOLDOWN_STORAGE_KEY, String(now));
+    } catch {
+      // ignore storage errors
+    }
+    lastTriggerAt = now;
+    return true;
+  }
+
+  function normText(el) {
+    return (el?.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+  }
+
+  function randomDelayMs(minMs, maxMs) {
+    const lo = Math.max(0, Number(minMs) || 0);
+    const hi = Math.max(lo, Number(maxMs) || 0);
+    if (hi <= 0) return 0;
+    return lo + Math.floor(Math.random() * (hi - lo + 1));
+  }
+
+  function isClickable(btn) {
+    return (
+      btn instanceof HTMLButtonElement &&
+      !btn.disabled &&
+      !btn.classList.contains("disabled") &&
+      btn.offsetParent !== null
+    );
+  }
+
+  function isInitialTravelText(text) {
+    return text === "travel to hideout";
+  }
+
+  function isInDemandConfirmText(text) {
+    return text.includes("in demand") || text.includes("teleport anyway");
+  }
+
+  function isLiveSearchPage() {
+    if (location.pathname.endsWith("/live")) return true;
+    const liveBtn = document.querySelector(".livesearch-btn");
+    return normText(liveBtn).includes("deactivate");
+  }
+
+  function getFirstResultRow() {
+    return document.querySelector(".resultset .row[data-id]:not(.exchange)");
+  }
+
+  function getDirectButton(row) {
+    return row.querySelector("button.direct-btn");
+  }
+
+  function getTopRowState() {
+    const row = getFirstResultRow();
+    if (!row) return null;
+
+    const listingId = row.getAttribute("data-id") || "";
+    const btn = getDirectButton(row);
+    if (!isClickable(btn)) return null;
+
+    const text = normText(btn);
+    if (!isInitialTravelText(text) && !isInDemandConfirmText(text)) return null;
+
+    return { row, btn, text, listingId };
+  }
+
+  function markConsumed(listingId) {
+    if (!listingId) return;
+    consumedListingIds.add(listingId);
+    if (consumedListingIds.size > 200) {
+      const oldest = consumedListingIds.values().next().value;
+      if (oldest !== undefined) consumedListingIds.delete(oldest);
+    }
+    const latest = readJsonStorage(LATEST_STORAGE_KEY);
+    if (latest && latest.listingId === listingId) {
+      removeStorage(LATEST_STORAGE_KEY);
+    }
+  }
+
+  function notifyVisible(message) {
+    if (document.visibilityState === "visible") {
+      showToast(message);
+    }
+    if (channel) {
+      channel.postMessage({ type: "TOAST", message });
+    }
+  }
+
+  function clearActiveTimers() {
+    if (activeObserver) {
+      activeObserver.disconnect();
+      activeObserver = null;
+    }
+    if (activeTimeout) {
+      clearTimeout(activeTimeout);
+      activeTimeout = null;
+    }
+    if (activeDelayTimer) {
+      clearTimeout(activeDelayTimer);
+      activeDelayTimer = null;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Teleport & in-demand confirmation
+  // ---------------------------------------------------------------------------
+
+  function watchAndConfirmInDemand(row) {
+    clearActiveTimers();
+
+    const tryConfirm = () => {
+      const btn = getDirectButton(row);
+      if (!isClickable(btn)) return false;
+      if (!isInDemandConfirmText(normText(btn))) return false;
+
+      clearActiveTimers();
+
+      const doClick = () => {
+        if (isClickable(btn) && isInDemandConfirmText(normText(btn))) {
+          btn.click();
+          notifyVisible("In-demand confirmed");
+        }
+      };
+
+      const delayMs = randomDelayMs(CONFIG.CONFIRM_DELAY_MIN_MS, CONFIG.CONFIRM_DELAY_MAX_MS);
+      if (delayMs <= 0) {
+        doClick();
+      } else {
+        activeDelayTimer = setTimeout(() => {
+          activeDelayTimer = null;
+          doClick();
+        }, delayMs);
+      }
+      return true;
+    };
+
+    if (tryConfirm()) return;
+
+    // Trade2 relabels the same row's button to "In demand / Teleport anyway?"
+    // after the first POST /api/trade2/whisper returns without success.
+    activeObserver = new MutationObserver(() => tryConfirm());
+    activeObserver.observe(row, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["disabled", "class"],
+    });
+
+    activeTimeout = setTimeout(() => {
+      clearActiveTimers();
+    }, CONFIG.CONFIRM_TIMEOUT_MS);
+  }
+
+  function clickRowTeleport(row, listingId, labelSuffix = "") {
+    const btn = getDirectButton(row);
+    if (!isClickable(btn)) {
+      notifyVisible("No Travel to Hideout button on top row");
+      return false;
+    }
+
+    const text = normText(btn);
+    if (!isInitialTravelText(text) && !isInDemandConfirmText(text)) {
+      notifyVisible("Top row is not Travel to Hideout");
+      return false;
+    }
+
+    markConsumed(listingId);
+
+    if (isInitialTravelText(text)) {
+      watchAndConfirmInDemand(row);
+      btn.click();
+      notifyVisible(`Travel clicked${labelSuffix}`);
+      return true;
+    }
+
+    clearActiveTimers();
+    btn.click();
+    notifyVisible(`In-demand confirmed${labelSuffix}`);
+    return true;
+  }
+
+  function triggerLocalTop(labelSuffix = "") {
+    const top = getTopRowState();
+    if (!top) {
+      notifyVisible("No Travel to Hideout button on top row");
+      return false;
+    }
+    return clickRowTeleport(top.row, top.listingId, labelSuffix);
+  }
+
+  function triggerArmedRow(row, listingId) {
+    markConsumed(listingId);
+    clearActiveTimers();
+
+    const delayMs = randomDelayMs(
+      CONFIG.FIRST_CLICK_DELAY_MIN_MS,
+      CONFIG.FIRST_CLICK_DELAY_MAX_MS
+    );
+    if (delayMs <= 0) {
+      clickRowTeleport(row, listingId, " (armed)");
+      return;
+    }
+
+    activeDelayTimer = setTimeout(() => {
+      activeDelayTimer = null;
+      if (!row.isConnected) return;
+      clickRowTeleport(row, listingId, " (armed)");
+    }, delayMs);
+  }
+
+  function handleHotkey(allowLocalFallback) {
+    if (waitForNextMode) {
+      // Shared armed flag lets whichever trade2 tab refreshes next claim it once.
+      if (readJsonStorage(ARMED_STORAGE_KEY)) {
+        removeStorage(ARMED_STORAGE_KEY);
+        notifyVisible("Disarmed");
+      } else {
+        writeJsonStorage(ARMED_STORAGE_KEY, { at: Date.now() });
+        notifyVisible("Armed: waiting for next listing");
+      }
+      return;
+    }
+
+    const latest = readJsonStorage(LATEST_STORAGE_KEY);
+    if (latest && typeof latest.tabId === "string") {
+      if (latest.tabId === TAB_ID) {
+        triggerLocalTop();
+        return;
+      }
+      if (channel) {
+        channel.postMessage({ type: "DO_TELEPORT", targetTabId: latest.tabId });
+        return;
+      }
+    }
+
+    if (allowLocalFallback) {
+      triggerLocalTop();
+    } else {
+      notifyVisible("No new Travel to Hideout result found");
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Top-row watcher (detects newly arriving live/refreshed listings)
+  // ---------------------------------------------------------------------------
+
+  function syncTopRow() {
+    syncQueued = false;
+    const isLive = isLiveSearchPage();
+    const row = getFirstResultRow();
+    const topId = row?.getAttribute("data-id") || null;
+
+    if (isLive !== wasLiveSearch) {
+      wasLiveSearch = isLive;
+      if (isLive) {
+        // Keep the existing top row as baseline so only results arriving after live search activates count as new
+        lastTopListingId = topId;
+        return;
+      }
+    }
+
+    if (!topId) {
+      lastTopListingId = null;
+      return;
+    }
+
+    if (topId === lastTopListingId) return;
+    lastTopListingId = topId;
+
+    // Ignore initial static search results on load; only subsequent updates count as new.
+    if (!isLive && !hasSeenInitialNonLiveTop) {
+      hasSeenInitialNonLiveTop = true;
+      return;
+    }
+
+    if (consumedListingIds.has(topId)) return;
+
+    if (waitForNextMode && readJsonStorage(ARMED_STORAGE_KEY)) {
+      // Disarm immediately so only one listing fires even if multiple tabs refresh together.
+      removeStorage(ARMED_STORAGE_KEY);
+      triggerArmedRow(row, topId);
+      return;
+    }
+
+    writeJsonStorage(LATEST_STORAGE_KEY, {
+      tabId: TAB_ID,
+      listingId: topId,
+      at: Date.now(),
+    });
+  }
+
+  function scheduleSyncTopRow() {
+    if (syncQueued) return;
+    syncQueued = true;
+    queueMicrotask(syncTopRow);
+  }
+
+  const pageObserver = new MutationObserver(() => scheduleSyncTopRow());
+  // Only watch childList (not attributes) to avoid firing on hover/tooltip changes.
+  pageObserver.observe(document.body, { childList: true, subtree: true });
+  wasLiveSearch = isLiveSearchPage();
+  syncTopRow();
+
+  if (channel) {
+    channel.addEventListener("message", (event) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== "object") return;
+
+      if (msg.type === "DO_TELEPORT" && msg.targetTabId === TAB_ID) {
+        triggerLocalTop(" (other tab)");
+      } else if (msg.type === "TOAST" && document.visibilityState === "visible") {
+        showToast(msg.message);
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Single-leader local HTTP long-poll bridge (for global hotkey while unfocused)
+  // ---------------------------------------------------------------------------
+
+  function stopBridgePolling() {
+    bridgeStopped = true;
+    if (bridgeRetryTimer) {
+      clearTimeout(bridgeRetryTimer);
+      bridgeRetryTimer = null;
+    }
+    if (bridgeRequestHandle && typeof bridgeRequestHandle.abort === "function") {
+      try {
+        bridgeRequestHandle.abort();
+      } catch {
+        // ignore
+      }
+    }
+    bridgeRequestHandle = null;
+  }
+
+  function pollBridgeOnce() {
+    if (!CONFIG.BRIDGE_ENABLED || bridgeStopped || typeof GM_xmlhttpRequest !== "function") {
+      return;
+    }
+
+    // init=1 fetches the current sequence without firing a stale trigger on startup.
+    const query = bridgeSeq === null ? "init=1" : `since=${encodeURIComponent(bridgeSeq)}`;
+    const url = `${CONFIG.BRIDGE_URL.replace(/\/+$/, "")}/poll?${query}`;
+
+    // GM_xmlhttpRequest bypasses page CSP and HTTPS->localhost mixed-content blocks.
+    bridgeRequestHandle = GM_xmlhttpRequest({
+      method: "GET",
+      url,
+      timeout: POLL_TIMEOUT_MS,
+      onload(response) {
+        bridgeRequestHandle = null;
+        if (bridgeStopped) return;
+
+        if (response.status === 200) {
+          try {
+            const data = JSON.parse(response.responseText || "{}");
+            if (typeof data.seq === "number") {
+              const triggered = bridgeSeq !== null && data.seq > bridgeSeq;
+              bridgeSeq = data.seq;
+              if (triggered && claimTriggerCooldown()) {
+                handleHotkey(false);
+              }
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+          pollBridgeOnce();
+          return;
+        }
+
+        bridgeRetryTimer = setTimeout(pollBridgeOnce, POLL_RETRY_MS);
+      },
+      onerror() {
+        bridgeRequestHandle = null;
+        if (!bridgeStopped) {
+          bridgeRetryTimer = setTimeout(pollBridgeOnce, POLL_RETRY_MS);
+        }
+      },
+      ontimeout() {
+        bridgeRequestHandle = null;
+        if (!bridgeStopped) {
+          pollBridgeOnce();
+        }
+      },
+    });
+  }
+
+  if (CONFIG.BRIDGE_ENABLED && typeof GM_xmlhttpRequest === "function") {
+    if (navigator.locks && typeof navigator.locks.request === "function") {
+      // Hold one long-poll connection across all tabs to stay under the 6-connection host limit.
+      // The never-resolving promise keeps the lock until this tab closes, then another tab takes over.
+      navigator.locks.request(LOCK_NAME, () => {
+        pollBridgeOnce();
+        return new Promise(() => {});
+      });
+    } else {
+      pollBridgeOnce();
+    }
+  }
+
+  window.addEventListener("pagehide", () => {
+    stopBridgePolling();
+    const latest = readJsonStorage(LATEST_STORAGE_KEY);
+    if (latest && latest.tabId === TAB_ID) {
+      removeStorage(LATEST_STORAGE_KEY);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // UI toast + in-browser hotkey + manual click auto-confirm
+  // ---------------------------------------------------------------------------
+
+  function isEditableFocused(target) {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName;
+    return (
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      target.isContentEditable
+    );
+  }
+
+  function isFunctionKey(key) {
+    return /^F([1-9]|1[0-2])$/i.test(key);
+  }
+
+  let toastEl = null;
+  let toastTimer = null;
+
+  function showToast(message) {
+    if (!toastEl) {
+      toastEl = document.createElement("div");
+      toastEl.style.cssText = [
+        "position: fixed",
+        "bottom: 16px",
+        "right: 16px",
+        "z-index: 2147483647",
+        "padding: 8px 12px",
+        "border-radius: 6px",
+        "background: rgba(20, 22, 26, 0.92)",
+        "color: #f3e5c3",
+        "border: 1px solid rgba(255, 255, 255, 0.16)",
+        "font: 12px/1.4 system-ui, -apple-system, sans-serif",
+        "pointer-events: none",
+        "opacity: 0",
+        "transition: opacity 0.15s ease",
+      ].join(";");
+      document.body.appendChild(toastEl);
+    }
+
+    toastEl.textContent = `[PoE2 TP] ${message}`;
+    toastEl.style.opacity = "1";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      if (toastEl) toastEl.style.opacity = "0";
+    }, 1800);
+  }
+
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (event.key.toLowerCase() !== CONFIG.HOTKEY.toLowerCase()) return;
+      if (!isFunctionKey(CONFIG.HOTKEY) && isEditableFocused(event.target)) return;
+
+      if (!claimTriggerCooldown()) return;
+
+      event.preventDefault();
+      handleHotkey(true);
+    },
+    true
+  );
+
+  if (CONFIG.AUTO_CONFIRM_MANUAL_CLICK) {
+    document.addEventListener(
+      "click",
+      (event) => {
+        // Only react to real mouse clicks so our own btn.click() doesn't re-enter this handler.
+        if (!event.isTrusted) return;
+        const btn =
+          event.target instanceof Element
+            ? event.target.closest("button.direct-btn")
+            : null;
+        if (!btn) return;
+        const row = btn.closest(".row[data-id]");
+        if (!row) return;
+        markConsumed(row.getAttribute("data-id") || "");
+        if (isInitialTravelText(normText(btn))) {
+          watchAndConfirmInDemand(row);
+        }
+      },
+      true
+    );
+  }
+})();
