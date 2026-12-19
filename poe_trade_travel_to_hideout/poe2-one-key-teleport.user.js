@@ -35,6 +35,8 @@
     CONFIRM_TIMEOUT_MS: 5000,
     // Minimum interval (ms) between hotkey triggers
     COOLDOWN_MS: 350,
+    // Log key events (bridge triggers, new listings, clicks, in-demand confirms) to DevTools console
+    DEBUG: false,
   };
 
   const CHANNEL_NAME = "poe2-one-key-teleport-v5";
@@ -49,6 +51,13 @@
     typeof crypto !== "undefined" && crypto.randomUUID
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const SHORT_TAB_ID = TAB_ID.slice(0, 6);
+
+  function debugLog(...args) {
+    if (!CONFIG.DEBUG) return;
+    const ts = new Date().toISOString().slice(11, 23);
+    console.log(`[PoE2 TP ${ts} ${SHORT_TAB_ID}]`, ...args);
+  }
 
   const channel =
     typeof BroadcastChannel !== "undefined"
@@ -221,14 +230,15 @@
 
       clearActiveTimers();
 
+      const delayMs = randomDelayMs(CONFIG.CONFIRM_DELAY_MIN_MS, CONFIG.CONFIRM_DELAY_MAX_MS);
       const doClick = () => {
         if (isClickable(btn) && isInDemandConfirmText(normText(btn))) {
+          debugLog("in-demand confirmed", { delayMs });
           btn.click();
           notifyVisible("In-demand confirmed");
         }
       };
 
-      const delayMs = randomDelayMs(CONFIG.CONFIRM_DELAY_MIN_MS, CONFIG.CONFIRM_DELAY_MAX_MS);
       if (delayMs <= 0) {
         doClick();
       } else {
@@ -261,12 +271,14 @@
   function clickRowTeleport(row, listingId, labelSuffix = "") {
     const btn = getDirectButton(row);
     if (!isClickable(btn)) {
+      debugLog("click skipped: button unavailable", { listingId });
       notifyVisible("No Travel to Hideout button on top row");
       return false;
     }
 
     const text = normText(btn);
     if (!isInitialTravelText(text) && !isInDemandConfirmText(text)) {
+      debugLog("click skipped: unexpected button", { listingId, text });
       notifyVisible("Top row is not Travel to Hideout");
       return false;
     }
@@ -275,12 +287,14 @@
 
     if (isInitialTravelText(text)) {
       watchAndConfirmInDemand(row);
+      debugLog("travel clicked", { listingId });
       btn.click();
       notifyVisible(`Travel clicked${labelSuffix}`);
       return true;
     }
 
     clearActiveTimers();
+    debugLog("in-demand clicked directly", { listingId });
     btn.click();
     notifyVisible(`In-demand confirmed${labelSuffix}`);
     return true;
@@ -303,6 +317,7 @@
       CONFIG.FIRST_CLICK_DELAY_MIN_MS,
       CONFIG.FIRST_CLICK_DELAY_MAX_MS
     );
+    debugLog("armed listing caught", { listingId, delayMs });
     if (delayMs <= 0) {
       clickRowTeleport(row, listingId, " (armed)");
       return;
@@ -316,6 +331,7 @@
   }
 
   function handleAction(action, allowLocalFallback) {
+    debugLog("action", { action, allowLocalFallback });
     if (action === "wait") {
       // Shared armed flag lets whichever trade2 tab refreshes next claim it once.
       if (readJsonStorage(ARMED_STORAGE_KEY)) {
@@ -399,6 +415,7 @@
       return;
     }
 
+    debugLog("new top listing", { topId });
     writeJsonStorage(LATEST_STORAGE_KEY, {
       tabId: TAB_ID,
       listingId: topId,
@@ -477,6 +494,7 @@
               bridgeSeq = data.seq;
               if (triggered) {
                 const action = data.action === "wait" ? "wait" : "travel";
+                debugLog("bridge trigger", { seq: data.seq, action });
                 if (claimTriggerCooldown(action)) {
                   handleAction(action, false);
                 }

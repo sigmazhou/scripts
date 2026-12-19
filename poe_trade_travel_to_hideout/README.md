@@ -42,6 +42,7 @@ Editable at the top of `poe2-one-key-teleport.user.js`:
 - `FIRST_CLICK_DELAY_MIN_MS` / `FIRST_CLICK_DELAY_MAX_MS` (`100–180`): Random delay before clicking a newly arrived listing after arming with `F3`.
 - `CONFIRM_DELAY_MIN_MS` / `CONFIRM_DELAY_MAX_MS` (`100–180`): Random delay before clicking `In demand / Teleport anyway?`.
 - `BRIDGE_ENABLED` (`true`) / `BRIDGE_URL` (`"http://127.0.0.1:47821"`): Local bridge connection.
+- `DEBUG` (`false`): Enable timestamped `[PoE2 TP ...]` logs in the browser DevTools console.
 
 ## Avoiding Background Tab Delay
 
