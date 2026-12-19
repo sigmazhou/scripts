@@ -3,7 +3,7 @@
 // @namespace    poe2-one-key-teleport
 // @version      5.0.0
 // @description  One-key top-row "Travel to Hideout" on the latest alerted PoE2 trade2 tab, auto-confirming "In demand / Teleport anyway?", with optional background hotkey bridge.
-// @match        *://*.pathofexile.com/trade2/*
+// @match        *://*.pathofexile.com/trade*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
 // @connect      127.0.0.1
