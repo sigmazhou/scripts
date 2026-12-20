@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PoE2 Trade One-Key Teleport (Latest Result + Background Hotkey)
 // @namespace    poe2-one-key-teleport
-// @version      5.0.0
+// @version      5.0.1
 // @description  One-key top-row "Travel to Hideout" on the latest alerted PoE2 trade2 tab, auto-confirming "In demand / Teleport anyway?", with optional background hotkey bridge.
 // @match        *://*.pathofexile.com/trade*
 // @run-at       document-idle
@@ -26,11 +26,11 @@
     AUTO_CONFIRM_MANUAL_CLICK: true,
     // Random delay range (ms) before the first click when Wait-for-Next catches a new listing
     FIRST_CLICK_DELAY_MIN_MS: 100,
-    FIRST_CLICK_DELAY_MAX_MS: 175,
+    FIRST_CLICK_DELAY_MAX_MS: 150,
     // Random delay range (ms) before clicking "In demand / Teleport anyway?".
     // Set both to 0 to click synchronously (avoids background-tab ~1s timer clamping when hidden/minimized).
     CONFIRM_DELAY_MIN_MS: 100,
-    CONFIRM_DELAY_MAX_MS: 175,
+    CONFIRM_DELAY_MAX_MS: 150,
     // Stop watching for an in-demand prompt after this duration (ms)
     CONFIRM_TIMEOUT_MS: 5000,
     // Minimum interval (ms) between hotkey triggers
