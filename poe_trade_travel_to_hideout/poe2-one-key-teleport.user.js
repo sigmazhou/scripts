@@ -26,11 +26,11 @@
     AUTO_CONFIRM_MANUAL_CLICK: true,
     // Random delay range (ms) before the first click when Wait-for-Next catches a new listing
     FIRST_CLICK_DELAY_MIN_MS: 100,
-    FIRST_CLICK_DELAY_MAX_MS: 180,
+    FIRST_CLICK_DELAY_MAX_MS: 175,
     // Random delay range (ms) before clicking "In demand / Teleport anyway?".
     // Set both to 0 to click synchronously (avoids background-tab ~1s timer clamping when hidden/minimized).
     CONFIRM_DELAY_MIN_MS: 100,
-    CONFIRM_DELAY_MAX_MS: 180,
+    CONFIRM_DELAY_MAX_MS: 175,
     // Stop watching for an in-demand prompt after this duration (ms)
     CONFIRM_TIMEOUT_MS: 5000,
     // Minimum interval (ms) between hotkey triggers
@@ -40,7 +40,9 @@
   };
 
   const CHANNEL_NAME = "poe2-one-key-teleport-v5";
+  // Most recent unconsumed live-search listing across tabs: { tabId: string, listingId: string, at: number (epoch ms) }
   const LATEST_STORAGE_KEY = "poe2_tp_latest_v5";
+  // Present while Wait-for-Next (F3) is armed across tabs: { at: number (epoch ms) }
   const ARMED_STORAGE_KEY = "poe2_tp_armed_v5";
   const COOLDOWN_STORAGE_PREFIX = "poe2_tp_last_trigger_v5_";
   const LOCK_NAME = "poe2-tp-bridge-leader-v5";
@@ -69,7 +71,6 @@
 
   let lastTopListingId = null;
   let wasLiveSearch = false;
-  let hasSeenInitialNonLiveTop = false;
   let syncQueued = false;
 
   let activeObserver = null;
@@ -152,9 +153,16 @@
   }
 
   function isLiveSearchPage() {
-    if (location.pathname.endsWith("/live")) return true;
+    if (/\/live\/?$/i.test(location.pathname)) return true;
     const liveBtn = document.querySelector(".livesearch-btn");
     return normText(liveBtn).includes("deactivate");
+  }
+
+  function clearLatestIfOwned() {
+    const latest = readJsonStorage(LATEST_STORAGE_KEY);
+    if (latest && latest.tabId === TAB_ID) {
+      removeStorage(LATEST_STORAGE_KEY);
+    }
   }
 
   function getFirstResultRow() {
@@ -163,20 +171,6 @@
 
   function getDirectButton(row) {
     return row.querySelector("button.direct-btn");
-  }
-
-  function getTopRowState() {
-    const row = getFirstResultRow();
-    if (!row) return null;
-
-    const listingId = row.getAttribute("data-id") || "";
-    const btn = getDirectButton(row);
-    if (!isClickable(btn)) return null;
-
-    const text = normText(btn);
-    if (!isInitialTravelText(text) && !isInDemandConfirmText(text)) return null;
-
-    return { row, btn, text, listingId };
   }
 
   function markConsumed(listingId) {
@@ -301,12 +295,17 @@
   }
 
   function triggerLocalTop(labelSuffix = "") {
-    const top = getTopRowState();
-    if (!top) {
+    if (!isLiveSearchPage()) {
+      clearLatestIfOwned();
+      notifyVisible("Live search is not active on this tab");
+      return false;
+    }
+    const row = getFirstResultRow();
+    if (!row) {
       notifyVisible("No Travel to Hideout button on top row");
       return false;
     }
-    return clickRowTeleport(top.row, top.listingId, labelSuffix);
+    return clickRowTeleport(row, row.getAttribute("data-id") || "", labelSuffix);
   }
 
   function triggerArmedRow(row, listingId) {
@@ -325,7 +324,7 @@
 
     activeDelayTimer = setTimeout(() => {
       activeDelayTimer = null;
-      if (!row.isConnected) return;
+      if (!row.isConnected || !isLiveSearchPage()) return;
       clickRowTeleport(row, listingId, " (armed)");
     }, delayMs);
   }
@@ -333,13 +332,13 @@
   function handleAction(action, allowLocalFallback) {
     debugLog("action", { action, allowLocalFallback });
     if (action === "wait") {
-      // Shared armed flag lets whichever trade2 tab refreshes next claim it once.
+      // Shared armed flag lets whichever live-search tab receives a new listing next claim it once.
       if (readJsonStorage(ARMED_STORAGE_KEY)) {
         removeStorage(ARMED_STORAGE_KEY);
         notifyVisible("Disarmed");
       } else {
         writeJsonStorage(ARMED_STORAGE_KEY, { at: Date.now() });
-        notifyVisible("Armed: waiting for next listing");
+        notifyVisible("Armed: waiting for next live-search listing");
       }
       return;
     }
@@ -353,22 +352,24 @@
     const latest = readJsonStorage(LATEST_STORAGE_KEY);
     if (latest && typeof latest.tabId === "string") {
       if (latest.tabId === TAB_ID) {
-        triggerLocalTop();
-        return;
-      }
-      if (channel) {
+        if (isLiveSearchPage()) {
+          triggerLocalTop();
+          return;
+        }
+        clearLatestIfOwned();
+      } else if (channel) {
         channel.postMessage({ type: "DO_TELEPORT", targetTabId: latest.tabId });
         return;
       }
     }
 
-    if (allowLocalFallback) {
+    if (allowLocalFallback && isLiveSearchPage()) {
       triggerLocalTop();
     } else {
       notifyVisible(
         cancelledWait
-          ? "Wait cancelled; no new Travel to Hideout result found"
-          : "No new Travel to Hideout result found"
+          ? "Wait cancelled; no live-search Travel to Hideout result found"
+          : "No live-search Travel to Hideout result found"
       );
     }
   }
@@ -390,6 +391,12 @@
         lastTopListingId = topId;
         return;
       }
+      clearLatestIfOwned();
+    }
+
+    if (!isLive) {
+      lastTopListingId = topId;
+      return;
     }
 
     if (!topId) {
@@ -399,12 +406,6 @@
 
     if (topId === lastTopListingId) return;
     lastTopListingId = topId;
-
-    // Ignore initial static search results on load; only subsequent updates count as new.
-    if (!isLive && !hasSeenInitialNonLiveTop) {
-      hasSeenInitialNonLiveTop = true;
-      return;
-    }
 
     if (consumedListingIds.has(topId)) return;
 
@@ -539,10 +540,7 @@
 
   window.addEventListener("pagehide", () => {
     stopBridgePolling();
-    const latest = readJsonStorage(LATEST_STORAGE_KEY);
-    if (latest && latest.tabId === TAB_ID) {
-      removeStorage(LATEST_STORAGE_KEY);
-    }
+    clearLatestIfOwned();
   });
 
   // ---------------------------------------------------------------------------

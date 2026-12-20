@@ -30,8 +30,8 @@ Without the bridge, the hotkeys (`F2` / `F3`) only work while a trade2 tab is fo
 
 ## Usage
 
-- **Travel Now (`F2`):** Clicks `Travel to Hideout` on the top row of whichever trade2 tab received the most recent new listing (falls back to the focused trade2 tab if pressed in-browser). Also cancels any active wait-for-next state.
-- **Wait for Next (`F3`):** Toggles one-shot arming (`Armed: waiting for next listing` / `Disarmed`). The next new listing across any trade2 tab disarms and clicks once after a short random delay.
+- **Travel Now (`F2`):** Clicks `Travel to Hideout` on the top row of whichever live-search enabled trade tab received the most recent new listing (falls back to the focused tab only if live search is active on it). Also cancels any active wait-for-next state.
+- **Wait for Next (`F3`):** Toggles one-shot arming (`Armed: waiting for next live-search listing` / `Disarmed`). The next new listing across any live-search enabled trade tab disarms and clicks once after a short random delay.
 - **Manual clicks:** Clicking `Travel to Hideout` with the mouse also auto-confirms the `In demand / Teleport anyway?` prompt (`AUTO_CONFIRM_MANUAL_CLICK`).
 
 ## Key `CONFIG` Options
