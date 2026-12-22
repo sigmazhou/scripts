@@ -5,8 +5,8 @@
 ; Sends POST http://127.0.0.1:47821/trigger?action=<travel|wait> to poe2_hotkey_bridge.py --http-only.
 ; Zero pip dependencies required (uses Python stdlib only).
 
-TRAVEL_HOTKEY := "F2"
-WAIT_HOTKEY := "F3"
+TRAVEL_HOTKEY := "~F2"
+WAIT_HOTKEY := "~F3"
 BRIDGE_URL := "http://127.0.0.1:47821/trigger"
 AUTO_START_BRIDGE := true
 
