@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PoE2 Trade One-Key Teleport (Latest Result + Background Hotkey)
 // @namespace    poe2-one-key-teleport
-// @version      5.0.1
+// @version      5.1.0
 // @description  One-key top-row "Travel to Hideout" on the latest alerted PoE2 trade2 tab, auto-confirming "In demand / Teleport anyway?", with optional background hotkey bridge.
 // @match        *://*.pathofexile.com/trade*
 // @run-at       document-idle
@@ -34,7 +34,7 @@
     // Stop watching for an in-demand prompt after this duration (ms)
     CONFIRM_TIMEOUT_MS: 5000,
     // Minimum interval (ms) between hotkey triggers
-    COOLDOWN_MS: 350,
+    COOLDOWN_MS: 250,
     // Log key events (bridge triggers, new listings, clicks, in-demand confirms) to DevTools console
     DEBUG: false,
   };
@@ -176,7 +176,7 @@
   function markConsumed(listingId) {
     if (!listingId) return;
     consumedListingIds.add(listingId);
-    if (consumedListingIds.size > 200) {
+    if (consumedListingIds.size > 100) {
       const oldest = consumedListingIds.values().next().value;
       if (oldest !== undefined) consumedListingIds.delete(oldest);
     }
@@ -294,8 +294,8 @@
     return true;
   }
 
-  function triggerLocalTop(labelSuffix = "") {
-    if (!isLiveSearchPage()) {
+  function triggerLocalTop(labelSuffix = "", requireLiveSearch = true) {
+    if (requireLiveSearch && !isLiveSearchPage()) {
       clearLatestIfOwned();
       notifyVisible("Live search is not active on this tab");
       return false;
@@ -363,8 +363,8 @@
       }
     }
 
-    if (allowLocalFallback && isLiveSearchPage()) {
-      triggerLocalTop();
+    if (allowLocalFallback) {
+      triggerLocalTop("", false);
     } else {
       notifyVisible(
         cancelledWait
